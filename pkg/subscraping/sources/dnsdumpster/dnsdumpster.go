@@ -4,32 +4,32 @@ package dnsdumpster
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"io"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/projectdiscovery/subfinder/v2/pkg/subscraping"
 )
 
-type response struct {
-	A []struct {
-		Host string `json:"host"`
-	} `json:"a"`
-	Ns []struct {
-		Host string `json:"host"`
-	} `json:"ns"`
-}
+// jwtRegex extracts the hx-headers JSON blob from the homepage form.
+// DNSDumpster's site uses HTMX with a per-session JWT injected as data-form-id="mainform".
+var jwtRegex = regexp.MustCompile(`<form[^>]*data-form-id="mainform"[^>]*hx-headers='([^']*)'`)
 
 // Source is the passive scraping agent
 type Source struct {
-	apiKeys   []string
 	timeTaken time.Duration
 	errors    int
 	results   int
 	requests  int
-	skipped   bool
 }
 
-// Run function returns all subdomains found with the service
+// Run function returns all subdomains found with the service.
+//
+// DNSDumpster does not expose a free public API. The website itself uses
+// HTMX with a short-lived JWT token injected into the homepage. We scrape
+// the homepage to obtain that JWT, then call the same internal HTMX
+// endpoint the site itself uses. This mirrors BBOT's approach.
 func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Session) <-chan subscraping.Result {
 	results := make(chan subscraping.Result)
 	s.errors = 0
@@ -42,44 +42,111 @@ func (s *Source) Run(ctx context.Context, domain string, session *subscraping.Se
 			close(results)
 		}(time.Now())
 
-		randomApiKey := subscraping.PickRandom(s.apiKeys, s.Name())
-		if randomApiKey == "" {
-			s.skipped = true
-			return
-		}
-
-		s.requests++
-		resp, err := session.Get(ctx, fmt.Sprintf("https://api.dnsdumpster.com/domain/%s", domain), "", map[string]string{"X-API-Key": randomApiKey})
+		jwt, err := s.fetchJWT(ctx, session)
 		if err != nil {
 			results <- subscraping.Result{Source: s.Name(), Type: subscraping.Error, Error: err}
 			s.errors++
-			session.DiscardHTTPResponse(resp)
 			return
 		}
-		defer session.DiscardHTTPResponse(resp)
 
-		var response response
-		err = json.NewDecoder(resp.Body).Decode(&response)
+		body, err := s.fetchSubdomains(ctx, session, domain, jwt)
 		if err != nil {
 			results <- subscraping.Result{Source: s.Name(), Type: subscraping.Error, Error: err}
 			s.errors++
-			session.DiscardHTTPResponse(resp)
 			return
 		}
 
-		for _, record := range append(response.A, response.Ns...) {
+		seen := make(map[string]struct{})
+		for _, sub := range session.Extractor.Extract(body) {
+			if sub == "" {
+				continue
+			}
+			if _, ok := seen[sub]; ok {
+				continue
+			}
+			seen[sub] = struct{}{}
 			select {
 			case <-ctx.Done():
 				return
-			case results <- subscraping.Result{Source: s.Name(), Type: subscraping.Subdomain, Value: record.Host}:
+			case results <- subscraping.Result{Source: s.Name(), Type: subscraping.Subdomain, Value: sub}:
 				s.results++
 			}
 		}
-
 	}()
 
 	return results
 }
+
+// fetchJWT scrapes the dnsdumpster homepage and extracts the JWT token
+// from the embedded HTMX form. Returns the bare token string suitable for
+// use as an Authorization header value.
+func (s *Source) fetchJWT(ctx context.Context, session *subscraping.Session) (string, error) {
+	s.requests++
+	resp, err := session.SimpleGet(ctx, "https://dnsdumpster.com/")
+	if err != nil {
+		session.DiscardHTTPResponse(resp)
+		return "", err
+	}
+	htmlBytes, err := io.ReadAll(resp.Body)
+	session.DiscardHTTPResponse(resp)
+	if err != nil {
+		return "", err
+	}
+
+	match := jwtRegex.FindStringSubmatch(string(htmlBytes))
+	if len(match) < 2 {
+		return "", errJWTNotFound
+	}
+
+	// hx-headers is a JSON object, often HTML-escaped (&quot; → "). Unescape
+	// before parsing.
+	headersJSON := strings.ReplaceAll(match[1], "&quot;", `"`)
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(headersJSON), &parsed); err != nil {
+		return "", err
+	}
+
+	jwt, ok := parsed["Authorization"]
+	if !ok || jwt == "" {
+		return "", errJWTNotFound
+	}
+	return jwt, nil
+}
+
+// fetchSubdomains POSTs to the htmld endpoint with the scraped JWT and
+// returns the raw HTML body for the caller to extract subdomains from.
+func (s *Source) fetchSubdomains(ctx context.Context, session *subscraping.Session, domain, jwt string) (string, error) {
+	headers := map[string]string{
+		"Authorization":  jwt,
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Origin":         "https://dnsdumpster.com",
+		"Referer":        "https://dnsdumpster.com/",
+		"HX-Request":     "true",
+		"HX-Target":      "results",
+		"HX-Current-URL": "https://dnsdumpster.com/",
+	}
+	body := strings.NewReader("target=" + strings.ToLower(domain))
+
+	s.requests++
+	resp, err := session.Post(ctx, "https://api.dnsdumpster.com/htmld/", "", headers, body)
+	if err != nil {
+		session.DiscardHTTPResponse(resp)
+		return "", err
+	}
+	respBytes, err := io.ReadAll(resp.Body)
+	session.DiscardHTTPResponse(resp)
+	if err != nil {
+		return "", err
+	}
+	return string(respBytes), nil
+}
+
+// errJWTNotFound is returned when the homepage scrape did not yield a token.
+var errJWTNotFound = &dnsdumpsterError{msg: "could not extract JWT from dnsdumpster homepage"}
+
+type dnsdumpsterError struct{ msg string }
+
+func (e *dnsdumpsterError) Error() string { return e.msg }
 
 // Name returns the name of the source
 func (s *Source) Name() string {
@@ -95,15 +162,15 @@ func (s *Source) HasRecursiveSupport() bool {
 }
 
 func (s *Source) KeyRequirement() subscraping.KeyRequirement {
-	return subscraping.RequiredKey
+	return subscraping.NoKey
 }
 
 func (s *Source) NeedsKey() bool {
 	return s.KeyRequirement() == subscraping.RequiredKey
 }
 
-func (s *Source) AddApiKeys(keys []string) {
-	s.apiKeys = keys
+func (s *Source) AddApiKeys(_ []string) {
+	// no key needed - JWT is scraped from the homepage
 }
 
 func (s *Source) Statistics() subscraping.Statistics {
@@ -112,6 +179,5 @@ func (s *Source) Statistics() subscraping.Statistics {
 		Results:   s.results,
 		Requests:  s.requests,
 		TimeTaken: s.timeTaken,
-		Skipped:   s.skipped,
 	}
 }

@@ -1,0 +1,13 @@
+# Use this Dockerfile only if you have already cross-compiled the Linux binary:
+#   $env:GOOS="linux"; $env:GOARCH="amd64"; $env:CGO_ENABLED="0"
+#   go build -o subfinder-plus ./cmd/subfinder
+#
+# Build image:
+#   docker build -f Dockerfile.plus-prebuilt -t subfinder-plus .
+
+FROM alpine:latest
+RUN apk upgrade --no-cache \
+    && apk add --no-cache bind-tools ca-certificates
+COPY subfinder-plus /usr/local/bin/subfinder-plus
+RUN chmod +x /usr/local/bin/subfinder-plus
+ENTRYPOINT ["subfinder-plus"]
